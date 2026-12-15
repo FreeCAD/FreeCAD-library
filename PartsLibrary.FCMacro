@@ -100,6 +100,30 @@ def translate(context, text):
     # Will fallback to Latin-1
     return QtGui.QApplication.translate(context, text)
 
+# file extensions shown by the browser and searched by the search bar
+PART_EXTENSIONS = (".fcstd", ".stp", ".step", ".brp", ".brep")
+
+def build_part_index(root):
+    "returns a sorted list of (relative path, absolute path) for every part under root"
+    index = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        # skip hidden folders such as .git
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for f in filenames:
+            if f.lower().endswith(PART_EXTENSIONS):
+                full = os.path.join(dirpath, f)
+                rel = os.path.relpath(full, root).replace("\\", "/")
+                index.append((rel, full))
+    index.sort(key=lambda item: item[0].lower())
+    return index
+
+def search_parts(index, text):
+    "returns the entries of index whose relative path contains every word of text, case-insensitive"
+    words = text.lower().split()
+    if not words:
+        return []
+    return [item for item in index if all(w in item[0].lower() for w in words)]
+
 class ExpFileSystemModel(QtGui.QFileSystemModel):
     "a custom QFileSystemModel that displays freecad file icons"
     def __init__(self):
@@ -137,7 +161,28 @@ class ExpDockWidget(QtGui.QDockWidget):
         self.folder.hideColumn(2)
         self.folder.hideColumn(3)
         self.folder.setRootIndex(self.dirmodel.index(LIBRARYPATH))
-        
+
+        # search bar: typing replaces the tree with a flat list of matching parts
+        self.librarypath = LIBRARYPATH
+        self.partindex = None
+        self.searchbox = QtGui.QLineEdit()
+        self.searchbox.setClearButtonEnabled(True)
+        self.searchtimer = QtCore.QTimer(self)
+        self.searchtimer.setSingleShot(True)
+        self.searchtimer.setInterval(200)
+        self.searchtimer.timeout.connect(self.runsearch)
+        self.searchbox.textChanged.connect(self.searchchanged)
+        self.searchbox.returnPressed.connect(self.runsearch)
+
+        self.results = QtGui.QListWidget()
+        self.results.itemClicked.connect(self.resultclicked)
+        self.results.itemDoubleClicked.connect(self.resultdoubleclicked)
+        self.results.currentItemChanged.connect(self.resultclicked)
+        self.results.hide()
+
+        self.resultlabel = QtGui.QLabel()
+        self.resultlabel.hide()
+
         self.preview = QtGui.QLabel()
         self.preview.setFixedHeight(128)
         
@@ -191,19 +236,22 @@ class ExpDockWidget(QtGui.QDockWidget):
         grid = QtGui.QGridLayout()
         grid.setSpacing(10)
 
-        grid.addWidget(self.folder,0,0,1,2)
-        grid.addWidget(self.prevbutton,1,0,1,2)
-        grid.addWidget(self.preview,2,0,1,2)
-        grid.addWidget(self.optbutton,3,0,1,2)
-        
-        grid.addWidget(self.updatebutton,4,0,1,1)
-        grid.addWidget(self.configbutton,4,1,1,1)
-        grid.addWidget(self.formatLabel,5,0,1,2)
-        grid.addWidget(self.fcstdCB,6,0,1,2)
-        grid.addWidget(self.stepCB,7,0,1,2)
-        grid.addWidget(self.stlCB,8,0,1,2)
-        grid.addWidget(self.savebutton,9,0,1,1)
-        grid.addWidget(self.pushbutton,9,1,1,1)
+        grid.addWidget(self.searchbox,0,0,1,2)
+        grid.addWidget(self.folder,1,0,1,2)
+        grid.addWidget(self.results,1,0,1,2)
+        grid.addWidget(self.resultlabel,2,0,1,2)
+        grid.addWidget(self.prevbutton,3,0,1,2)
+        grid.addWidget(self.preview,4,0,1,2)
+        grid.addWidget(self.optbutton,5,0,1,2)
+
+        grid.addWidget(self.updatebutton,6,0,1,1)
+        grid.addWidget(self.configbutton,6,1,1,1)
+        grid.addWidget(self.formatLabel,7,0,1,2)
+        grid.addWidget(self.fcstdCB,8,0,1,2)
+        grid.addWidget(self.stepCB,9,0,1,2)
+        grid.addWidget(self.stlCB,10,0,1,2)
+        grid.addWidget(self.savebutton,11,0,1,1)
+        grid.addWidget(self.pushbutton,11,1,1,1)
         
         global repo
         repo = None
@@ -238,9 +286,62 @@ class ExpDockWidget(QtGui.QDockWidget):
         self.pushbutton.setText(translate("PartsLibrary", "Push to Git"))
         self.optbutton.setText(translate("PartsLibrary", "Options ⏷"))
         self.prevbutton.setText(translate("PartsLibrary", "Preview ⏶"))
+        self.searchbox.setPlaceholderText(translate("PartsLibrary", "Search parts..."))
+
+    def searchchanged(self, text):
+        if text.strip():
+            self.searchtimer.start()
+        else:
+            # back to the normal tree; drop the index so the next search sees new files
+            self.searchtimer.stop()
+            self.partindex = None
+            self.results.clear()
+            self.results.hide()
+            self.resultlabel.hide()
+            self.folder.show()
+
+    def runsearch(self):
+        text = self.searchbox.text()
+        if not text.strip():
+            return
+        if self.partindex is None:
+            QtGui.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            try:
+                self.partindex = build_part_index(self.librarypath)
+            finally:
+                QtGui.QApplication.restoreOverrideCursor()
+        matches = search_parts(self.partindex, text)
+        self.preview.clear()
+        self.results.setUpdatesEnabled(False)
+        self.results.clear()
+        fcicon = QtGui.QIcon(':icons/freecad-doc.png')
+        for rel, full in matches:
+            folder, name = os.path.split(rel)
+            item = QtGui.QListWidgetItem(name)
+            item.setToolTip(rel)
+            item.setData(QtCore.Qt.UserRole, full)
+            if name.lower().endswith(".fcstd"):
+                item.setIcon(fcicon)
+            self.results.addItem(item)
+        self.results.setUpdatesEnabled(True)
+        self.resultlabel.setText(translate("PartsLibrary", "{} part(s) found").format(len(matches)))
+        self.folder.hide()
+        self.results.show()
+        self.resultlabel.show()
+
+    def resultclicked(self, item, previous=None):
+        if item:
+            self.showthumbnail(item.data(QtCore.Qt.UserRole))
+            self.resultlabel.setText(item.toolTip())
+
+    def resultdoubleclicked(self, item):
+        if item:
+            self.insertpart(item.data(QtCore.Qt.UserRole))
 
     def clicked(self, index):
-        path = self.dirmodel.filePath(index)
+        self.showthumbnail(self.dirmodel.filePath(index))
+
+    def showthumbnail(self, path):
         if path.lower().endswith(".fcstd"):
             zfile=zipfile.ZipFile(path)
             files=zfile.namelist()
@@ -259,7 +360,9 @@ class ExpDockWidget(QtGui.QDockWidget):
         self.preview.clear()
 
     def doubleclicked(self, index):
-        path = self.dirmodel.filePath(index)
+        self.insertpart(self.dirmodel.filePath(index))
+
+    def insertpart(self, path):
         if path.lower().endswith(".stp") or path.lower().endswith(".step") or path.lower().endswith(".brp") or path.lower().endswith(".brep"):
             Part.show(Part.read(path))
         elif path.lower().endswith(".fcstd"):
